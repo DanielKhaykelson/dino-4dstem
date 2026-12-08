@@ -268,6 +268,205 @@ def row_quality(centre_x, f0: int, period: int, n_scan: int,
     return ok
 
 
+# ---------------------------------------------------------------------------
+# Robust raster (long rows, small descan, sample excursions)
+# ---------------------------------------------------------------------------
+# The jump recipe above assumes rows of <= 160 frames and a flyback step of
+# more than 10 px.  One dataset broke both: rows of ~210-230 frames, a descan
+# of only ~10 px per row (the step sat right at the threshold), and a sample
+# feature that threw the fitted beam centre 50-80 px away for ~25 frames at
+# the same place in many rows (each one a "jump" as large as a flyback).  The
+# period is then taken from the descan SHAPE: folded at the true period every
+# row repeats the same sawtooth; folded at any other length it does not.  It
+# needs no threshold and is blind to excursions present in fewer than half the
+# rows.  It replaces the jump recipe only when that one's period folds
+# clearly worse (1.5x), so data the jump recipe already handles is unchanged.
+
+def _clean(x) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float64)
+    ok = np.isfinite(x)
+    if ok.sum() < 50:
+        raise ValueError("too few usable frame centres to find a raster")
+    return np.where(ok, x, np.median(x[ok]))
+
+
+def _active(xm: np.ndarray) -> tuple:
+    act = np.flatnonzero(np.abs(np.diff(xm)) > 0.02)
+    if len(act) < 2:
+        return 0, len(xm)
+    return int(act[0]), int(act[-1]) + 1
+
+
+def _fold(xm, a, b, P, demean=True):
+    """Rows of floor(P) frames starting at round(a + r P); with demean each
+    row's own median is removed (slow drift of the descan between rows)."""
+    L = int(np.floor(P))
+    n = int(np.floor((b - a - L) / P)) + 1 if b - a >= L else 0
+    if n < 4 or L < 2:
+        return None
+    st = a + np.rint(np.arange(n) * P).astype(np.int64)
+    g = xm[st[:, None] + np.arange(L)[None, :]]
+    return g - np.median(g, axis=1, keepdims=True) if demean else g
+
+
+def _misfit_adj(xm, a, b, P) -> float:
+    """Median |row r+1 - row r| (rows NOT demeaned): unbiased by the number
+    of rows, so long candidate periods get no free advantage, and a
+    candidate much shorter than the row pays for the ramp height between
+    its consecutive pieces."""
+    g = _fold(xm, a, b, P, demean=False)
+    if g is None:
+        return np.inf
+    return float(np.median(np.abs(np.diff(g, axis=0))))
+
+
+def _misfit(xm, a, b, P) -> float:
+    """Median |row - per-phase median| (rows demeaned): sharp in P because a
+    wrong period drifts the phase by the error every row."""
+    g = _fold(xm, a, b, P)
+    if g is None:
+        return np.inf
+    return float(np.median(np.abs(g - np.median(g, axis=0))))
+
+
+def _refine(xm, a, b, P, half=0.6, step=0.05):
+    best = (np.inf, float(P))
+    for q in np.arange(P - half, P + half + 1e-9, step):
+        if q >= 2:
+            best = min(best, (_misfit(xm, a, b, q), float(q)))
+    return best
+
+
+def robust_period(cx, pmin: int = 20) -> dict:
+    """Row period (to 0.05 frame) from the folded descan: coarse from
+    adjacent-row agreement (the shortest period whose multiples do no
+    better), then refined on the per-phase misfit.  Returns P, its misfit,
+    the despiked series xm and the active span (a, b)."""
+    from scipy.ndimage import median_filter
+    xm = median_filter(_clean(cx), 5, mode="nearest")
+    a, b = _active(xm)
+    pmax = max(pmin + 1, (b - a) // 4)
+    Ps = np.arange(pmin, pmax)
+    adj = np.array([_misfit_adj(xm, a, b, P) for P in Ps])
+    if not np.isfinite(adj).any():
+        raise ValueError("too few frames to fold into rows")
+    i0 = int(np.nanargmin(adj))
+    P0, m0 = int(Ps[i0]), float(adj[i0])
+    # A multiple won: take the period.  Generous (3x): a true sub-period of
+    # a sawtooth disagrees by half the descan between neighbours (tens of
+    # times the noise), while real descans can carry a weak two-row pattern
+    # (one dataset: 2.3x better at two rows) -- the fractional period is
+    # searched because a whole number of frames drifts.
+    for m in range(8, 1, -1):
+        q = P0 / m
+        if q < pmin:
+            continue
+        cand = [(_misfit_adj(xm, a, b, v), v)
+                for v in np.arange(q - 2, q + 2 + 1e-9, 0.25) if v >= pmin]
+        mq, v = min(cand)
+        if mq <= 3.0 * m0 + 1e-9:
+            P0, m0 = v, mq
+            break
+    # fine: the adjacent score is flat over a few frames; the per-phase
+    # misfit is not
+    m1, P = _refine(xm, a, b, P0, half=2.0, step=0.25)
+    m1, P = _refine(xm, a, b, P, half=0.3, step=0.05)
+    m_adj = min(m0, _misfit_adj(xm, a, b, P))
+    # how much better the period folds than a typical length: ~1 for a
+    # descan that does not repeat (compensated, or noise only)
+    contrast = float(np.nanmedian(adj[np.isfinite(adj)]) / max(m_adj, 1e-12))
+    return dict(P=float(P), misfit=float(m1), x0=_clean(cx), adj=m_adj,
+                contrast=contrast, xm=xm, a=a, b=b)
+
+
+def raster_from_profile(rp: dict) -> dict:
+    """Flyback threshold, exact period, flyback position / width and a clean
+    descan for the jump-based steps, from the period found by robust_period.
+
+    The descan used downstream (``x``) is the despiked series median-
+    filtered over ~P/3 frames: that keeps each flyback step where it is and
+    removes excursions shorter than ~P/6 frames, so the largest steps left
+    are the flybacks.  Their size sets the jump threshold (at most the usual
+    10 px); their times give the period to a fraction of a frame; the row
+    profile at that period gives the flyback width."""
+    from scipy.ndimage import median_filter
+    xm, a, b = rp["xm"], rp["a"], rp["b"]
+    P0 = rp["P"]
+    w = max(5, 2 * (int(P0) // 6) + 1)
+    x = median_filter(xm, w, mode="nearest")
+    d = np.diff(x, prepend=x[0])
+    k = max(4, int((b - a) / P0))
+    top = np.argsort(-np.abs(d))[:k]
+    fsign = np.sign(np.median(np.sign(d[top]))) or 1.0
+    s = -fsign                                       # ramp direction
+    J = float(np.median(np.abs(d[top])))
+    sig_d = 1.4826 * float(np.median(np.abs(np.diff(xm)
+                                            - np.median(np.diff(xm)))))
+    thr = float(np.clip(0.35 * J, max(4.0 * sig_d, 1.0), 10.0))
+    P = P0
+    try:
+        fr = refine_period(x, int(round(P0)), jump_px=thr, ramp_sign=s)
+        if fr is not None and abs(fr["P"] - P0) < 3 and fr["n_on"] >= 4:
+            P = float(fr["P"])
+    except Exception:
+        pass
+    L = int(np.floor(P))
+    # where the clean descan steps back (the jump times refer to this) ...
+    prof_c = np.median(_fold(x, a, b, P, demean=False), axis=0)
+    d1 = np.diff(prof_c, append=prof_c[0])
+    ret = (int(np.argmax(d1 * fsign)) + 1) % L
+    # ... and which frames around it are off the row's ramp, on the RAW
+    # descan (the median filters erase the frames in transit)
+    # (excursions far beyond the descan -- the beam fit thrown onto a
+    # sample feature -- are replaced by the clean descan first: being
+    # one-sided they would bend the per-phase median)
+    A = float(np.ptp(prof_c))
+    x0 = rp["x0"].copy()
+    far = np.abs(x0 - x) > max(1.5 * A, 3.0)
+    x0[far] = x[far]
+    prof = np.median(_fold(x0, a, b, P, demean=False), axis=0)
+    u = (np.arange(L) - ret) % L
+    sel = (u >= 0.3 * L) & (u < 0.9 * L)
+    c = np.polyfit(u[sel], prof[sel], 1)
+    res = prof - np.polyval(c, u)
+    sr = 1.4826 * float(np.median(np.abs(res[sel] - np.median(res[sel]))))
+    amp = abs(float(c[0])) * L
+    off = np.abs(res) > max(4.0 * sr, 0.05 * amp)
+    n_post = 0
+    while n_post < L // 3 and off[(ret + n_post) % L]:
+        n_post += 1
+    n_pre = 0
+    while n_pre < L // 6 and off[(ret - 1 - n_pre) % L]:
+        n_pre += 1
+    # one frame of margin on each side
+    n_fly = int(min(n_pre + n_post + 2, L // 3))
+    return dict(x=x, jump_px=thr, step_px=J, start_rel=-(n_pre + 1),
+                n_flyback=n_fly, ret_phase=ret, ramp_sign=float(s), P=P)
+
+
+def _raster_from_jumps(x, P: int, jump_px: float, start_rel: int,
+                       n_flyback: int, ramp_sign: float = -1.0) -> dict:
+    """find_raster's output for a known period and flyback width: the
+    flyback block starts start_rel frames from the jump (<= 0)."""
+    d = np.diff(x, prepend=x[0])
+    ramp = float(np.median(d))
+    jumps = np.flatnonzero(d * ramp_sign < -abs(jump_px))
+    if len(jumps) < 4:
+        raise ValueError(f"only {len(jumps)} flyback jumps found")
+    cnt = np.bincount(jumps % P, minlength=P)
+    k0 = int(np.argmax(cnt))
+    fly_phase = int((k0 + start_rel) % P)
+    n_flyback = int(min(max(n_flyback, 1), P - 1))
+    f0_phase = int((fly_phase + n_flyback) % P)
+    inwin = ((jumps - fly_phase) % P) < n_flyback
+    idx = np.arange(len(x))
+    return dict(period=int(P), n_scan=int(P - n_flyback),
+                n_flyback=n_flyback, fly_phase=fly_phase, f0_phase=f0_phase,
+                keep=((idx - f0_phase) % P) < (P - n_flyback),
+                confidence=float(inwin.mean()), ramp_px=ramp,
+                n_jumps=int(len(jumps)), jumps=jumps)
+
+
 def detect_raster(sig: dict, n_rows: Optional[int] = None) -> dict:
     """Full cellulose recipe on the signals from frame_signals.
 
@@ -275,17 +474,74 @@ def detect_raster(sig: dict, n_rows: Optional[int] = None) -> dict:
     slope check -> explicit frame_index (rows x n_scan).  If n_rows is not
     known (or cannot fit), the rows between the first and last flyback jump
     are kept.
+
+    The jump recipe is tried first; if its period folds the descan clearly
+    worse than the shape-based period (robust_period), the robust raster is
+    used instead (rows longer than 160 frames, small descan, excursions).
     """
+    try:
+        ras = find_raster(sig["cx"])
+    except ValueError:
+        ras = None
+    try:
+        rp = robust_period(sig["cx"])
+    except Exception:
+        rp = None
+    use_robust = False
+    if rp is not None and np.isfinite(rp["misfit"]) and rp["contrast"] >= 3:
+        # on the adjacent-row score: the per-phase one rewards any short
+        # period on a straight ramp
+        mA = (min(_misfit_adj(rp["xm"], rp["a"], rp["b"], q)
+                  for q in (ras["period"] - 1, ras["period"],
+                            ras["period"] + 1))
+              if ras is not None else np.inf)
+        use_robust = mA > 2.0 * rp["adj"] + 1e-9
+        if ras is not None and not use_robust:
+            # nearly the right period is not enough: one frame per row
+            # off shears the map by a frame per row (the jump recipe's own
+            # fractional refinement needs the >10 px jumps it may not
+            # have).  Switch when the jump period would drift by more
+            # than a quarter row over the scan AND folds worse.
+            PA, PR = float(ras["period"]), rp["P"]
+            rows = (rp["b"] - rp["a"]) / PR
+            ratio = PR / PA
+            multiple = round(ratio) >= 2 and abs(ratio - round(ratio)) < 0.02
+            if (not multiple and abs(PA - PR) * rows > 0.25 * PR
+                    and rp["misfit"] < _misfit(rp["xm"], rp["a"], rp["b"],
+                                               PA)):
+                use_robust = True
+    if ras is None and not use_robust:
+        raise ValueError("no raster: the descan neither jumps nor folds into "
+                         "repeating rows - enter the grid by hand.")
+    if not use_robust:
+        out = _detect_from(sig, ras, n_rows, jump_px=10.0)
+        out["method"] = "jumps"
+        return out
+    pr = raster_from_profile(rp)
+    ras = _raster_from_jumps(pr["x"], int(round(pr["P"])), pr["jump_px"],
+                             pr["start_rel"], pr["n_flyback"],
+                             pr["ramp_sign"])
+    out = _detect_from(dict(sig, cx=pr["x"]), ras, n_rows,
+                       jump_px=pr["jump_px"],
+                       fly_override=(pr["start_rel"], pr["n_flyback"]),
+                       ramp_sign=pr["ramp_sign"], frac_tol=2.0)
+    out["method"] = "descan shape"
+    out["jump_px"] = pr["jump_px"]
+    return out
+
+
+def _detect_from(sig: dict, ras: dict, n_rows: Optional[int],
+                 jump_px: float = 10.0, fly_override=None,
+                 ramp_sign=None, frac_tol=None) -> dict:
     cx, bf, tot = sig["cx"], sig["bf"], sig["tot"]
     N = len(cx)
-    ras = find_raster(cx)
     P, NS = ras["period"], ras["n_scan"]
     # a scan line need not last a whole number of frames: the jump times
     # give the period to a fraction of a frame; when the integer period
     # would drift too far (below) the fractional raster is used, otherwise
     # the integer recipe below, unchanged
     try:
-        fr = refine_period(cx, P)
+        fr = refine_period(cx, P, jump_px=jump_px, ramp_sign=ramp_sign)
     except Exception:
         fr = None
     rows_hint = int(n_rows) if n_rows else max(1, (N - ras["f0_phase"]) // P)
@@ -293,9 +549,14 @@ def detect_raster(sig: dict, n_rows: Optional[int] = None) -> dict:
     # accumulated drift over the scan exceeds a quarter of a row (seen on one dataset:
     # 0.45 x 138 = 62 frames; the cellulose scans, validated with the
     # integer recipe: 0.125 x 50 = 6 frames -> unchanged)
-    if (fr is not None and abs(fr["P"] - P) * rows_hint > 0.25 * NS
+    # (robust raster: frac_tol frames - its period is already exact)
+    tol = 0.25 * NS if frac_tol is None else frac_tol
+    if (fr is not None and abs(fr["P"] - P) * rows_hint > tol
             and fr["n_on"] >= 0.3 * rows_hint):
-        return detect_raster_fractional(sig, ras, fr, n_rows)
+        return detect_raster_fractional(sig, ras, fr, n_rows,
+                                        jump_px=jump_px,
+                                        fly_override=fly_override,
+                                        ramp_sign=ramp_sign)
     frac = bf / np.maximum(tot, 1)
     rows_fit = (N - ras["f0_phase"]) // P
     # rows actually scanned: one per flyback jump, first to last (the
@@ -348,7 +609,8 @@ def detect_raster(sig: dict, n_rows: Optional[int] = None) -> dict:
 # Non-integer row period
 # ---------------------------------------------------------------------------
 def refine_period(centre_x, P0: int, jump_px: float = 10.0,
-                  max_res: float = 1.5) -> Optional[dict]:
+                  max_res: float = 1.5,
+                  ramp_sign: Optional[float] = None) -> Optional[dict]:
     """Row period to a fraction of a frame, from the flyback jump times.
 
     A scan line need not last a whole number of frames (seen on one dataset: jumps every
@@ -365,7 +627,8 @@ def refine_period(centre_x, P0: int, jump_px: float = 10.0,
     xm = median_filter(x, 5, mode="nearest")
     d = np.diff(xm, prepend=xm[0])
     ramp = float(np.median(d))
-    J = np.flatnonzero(d * np.sign(ramp if ramp else 1.0) < -abs(jump_px))
+    sgn = ramp_sign if ramp_sign else np.sign(ramp if ramp else 1.0)
+    J = np.flatnonzero(d * sgn < -abs(jump_px))
     if len(J) < 4:
         return None
     ev = np.array([J[0]] + [j for a, j in zip(J[:-1], J[1:]) if j - a > 1],
@@ -397,7 +660,8 @@ def refine_period(centre_x, P0: int, jump_px: float = 10.0,
 
 def detect_raster_fractional(sig: dict, ras: dict, fr: dict,
                              n_rows: Optional[int] = None,
-                             jump_px: float = 10.0) -> dict:
+                             jump_px: float = 10.0, fly_override=None,
+                             ramp_sign: Optional[float] = None) -> dict:
     """detect_raster for a NON-INTEGER row period fr["P"]: row r starts at
     round(F0 + r * P).  The flyback block and scan start are found as in the
     integer recipe, but with the jump phases taken relative to the fitted
@@ -410,8 +674,8 @@ def detect_raster_fractional(sig: dict, ras: dict, fr: dict,
     Pc = int(np.ceil(Pf))
     d = np.diff(x, prepend=x[0])
     ramp = float(np.median(d))
-    jumps = np.flatnonzero(d * np.sign(ramp if ramp else 1.0)
-                           < -abs(jump_px))
+    sgn = ramp_sign if ramp_sign else np.sign(ramp if ramp else 1.0)
+    jumps = np.flatnonzero(d * sgn < -abs(jump_px))
     ph = np.floor(np.mod(jumps - t0, Pf)).astype(int) % Pc
     cnt = np.bincount(ph, minlength=Pc)
     # flyback width: as find_raster (phases carrying a real share of the
@@ -430,6 +694,10 @@ def detect_raster_fractional(sig: dict, ras: dict, fr: dict,
         w = sum(cnt[(k + j) % Pc] for j in range(n_fly))
         if w > best:
             best, start = w, k
+    if fly_override is not None:
+        # robust raster: the block starts n_pre frames before the return
+        # (the jump lattice t0), width from the row profile
+        start, n_fly = int(fly_override[0]), int(fly_override[1])
     delta = start + n_fly                    # scan starts after the block
     n_scan = int(np.floor(Pf)) - n_fly
     # all candidate rows: starts round(t0 + delta + r P) inside the series
@@ -440,7 +708,16 @@ def detect_raster_fractional(sig: dict, ras: dict, fr: dict,
     starts = np.rint(F).astype(np.int64)
     total = len(starts)
     frac = np.asarray(bf, float) / np.maximum(np.asarray(tot, float), 1)
-    want = int(n_rows) if n_rows else total
+    if n_rows:
+        want = int(n_rows)
+    else:
+        # rows actually scanned: one per flyback jump on the fitted lattice,
+        # first to last (the parked lead-in / tail have none), as the
+        # integer recipe does
+        kk = np.rint((jumps - t0) / Pf)
+        on = np.abs(jumps - t0 - kk * Pf) <= 2
+        want = (int(kk[on].max() - kk[on].min()) + 1 if on.sum() >= 2
+                else total)
     want = min(want, total)
     # per-row slope check, scan start by row coherence (as find_scan_start)
     t = np.arange(n_scan)

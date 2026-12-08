@@ -413,7 +413,8 @@ def ask_scan_shape(parent, N: int, H: int, W: int, get_frame=None,
         ax.set_xlabel("frame"); ax.set_ylabel("beam x (px)")
         ax.set_title(f"descan: {r['n_rows']} rows x {r['n_scan']} scan "
                      f"frames, period {r['period']:.2f} ({r['n_flyback']} "
-                     f"flyback), first scan frame {r['f0']}", fontsize=10)
+                     f"flyback), first scan frame {int(round(r['f0']))}",
+                     fontsize=10)
         ax.legend(fontsize=8, markerscale=6, loc="upper right")
         # zoom: the lead-in and the first rows
         ax = fig.add_subplot(gs[1, 0])
@@ -500,13 +501,18 @@ def ask_scan_shape(parent, N: int, H: int, W: int, get_frame=None,
             fly_info.configure(text=(
                 f"Raster: {r['period']:g} frames per row = {nx} scan + "
                 f"{r['n_flyback']} flyback.  Scan starts at frame "
-                f"{r['f0']}; {ny} rows kept"
+                f"{int(round(r['f0']))}; {ny} rows kept"
                 + (f" ({r['rows_rejected']} row(s) failed the slope check)"
                    if r["rows_rejected"] else "")
                 + f".\nConfidence {r['raster_conf']:.2f}, "
                 f"row-to-row correlation {r['row_corr']:.3f}."
+                + ("  Rows found from the descan shape (long rows / small "
+                   f"descan; jump threshold {r.get('jump_px', 0):.1f} px)."
+                   if r.get("method") == "descan shape" else "")
                 + ("  " + "  ".join(notes) if notes else "")))
         except Exception as e:
+            import traceback
+            traceback.print_exc()
             fly_info.configure(text=f"no raster found: {e}")
         finally:
             detect_btn.configure(state="normal", text="Yes - find it for me")
