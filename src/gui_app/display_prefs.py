@@ -103,3 +103,72 @@ def class_palette(K: int) -> ListedColormap:
         return ListedColormap([cmap(i % n) for i in range(K)])
     # continuous fallback: sample evenly
     return ListedColormap([cmap(i / max(K - 1, 1)) for i in range(K)])
+
+
+# ---- scan pixel aspect --------------------------------------------------
+# A scan need not have square pixels (rows farther apart than columns, e.g.
+# a spectrum-image box of 2.2 : 1 holding 203 x 34 positions).  The user
+# gives the pixel aspect (y step / x step) for the loaded scan; every map of
+# that scan shape the GUI draws with the default aspect is then shown at
+# its true proportions.  This is done once, here, by wrapping Axes.imshow:
+# an image whose first two dimensions equal a registered scan shape, drawn
+# without an explicit extent or a non-default aspect, gets
+# aspect = y step / x step.  With nothing registered (aspect 1) nothing
+# changes.
+import weakref
+
+import numpy as np
+from matplotlib.axes import Axes
+
+_aspects: dict = {}                  # (ny, nx) -> y step / x step
+_axes_seen = weakref.WeakSet()       # axes that drew a default-aspect image
+_orig_imshow = Axes.imshow
+
+
+def get_scan_aspect(shape) -> float:
+    return float(_aspects.get(tuple(int(v) for v in shape[:2]), 1.0))
+
+
+def set_scan_aspect(shape, aspect: float, detector_shape=None) -> str:
+    """Show maps of scan `shape` (ny, nx) with pixel aspect y/x = `aspect`.
+    Returns "" on success, else why not (a scan shaped like the detector
+    could not be told apart from diffraction patterns)."""
+    shape = tuple(int(v) for v in shape[:2])
+    a = float(aspect)
+    if not np.isfinite(a) or a <= 0:
+        return "the pixel aspect must be a positive number"
+    if detector_shape is not None and tuple(
+            int(v) for v in detector_shape[:2]) == shape and a != 1.0:
+        return ("the scan has the same shape as the detector "
+                f"{shape}, so maps cannot be told apart from patterns")
+    if abs(a - 1.0) < 1e-9:
+        _aspects.pop(shape, None)
+    else:
+        _aspects[shape] = a
+    # images already on screen: re-aspect the axes that show this shape
+    for ax in list(_axes_seen):
+        try:
+            if any(tuple(np.shape(im.get_array())[:2]) == shape
+                   for im in ax.get_images()):
+                ax.set_aspect(a)
+                ax.figure.canvas.draw_idle()
+        except Exception:
+            pass
+    _notify()
+    return ""
+
+
+def _imshow_with_scan_aspect(self, X, *args, **kw):
+    try:
+        if "extent" not in kw and kw.get("aspect", None) in (None, "equal"):
+            _axes_seen.add(self)
+            a = _aspects.get(tuple(np.shape(X)[:2])) if _aspects else None
+            if a:
+                kw["aspect"] = a
+    except Exception:
+        pass
+    return _orig_imshow(self, X, *args, **kw)
+
+
+if getattr(Axes.imshow, "__name__", "") != "_imshow_with_scan_aspect":
+    Axes.imshow = _imshow_with_scan_aspect

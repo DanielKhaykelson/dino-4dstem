@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import threading
 
+import os
 import numpy as np
 import customtkinter as ctk
 from matplotlib.figure import Figure
@@ -172,6 +173,15 @@ class ViewingPanel(ctk.CTkFrame):
             command=lambda v: display_prefs.set_diff_cmap_name(v)
             ).pack(side="left", padx=2)
         display_prefs.subscribe(self._on_diff_cmap_change)
+        # scan pixel aspect: rows may be farther apart than columns
+        ctk.CTkLabel(exp, text="pixel aspect y/x:").pack(side="left",
+                                                         padx=(12, 2))
+        self.aspect_var = ctk.StringVar(value="1")
+        ctk.CTkEntry(exp, textvariable=self.aspect_var, width=52).pack(
+            side="left")
+        ctk.CTkButton(exp, text="apply", width=54,
+                      command=self._apply_aspect).pack(side="left",
+                                                       padx=(4, 0))
 
         # --- measurement / analysis tools (operate on the window's mean DP) ---
         tools = ctk.CTkFrame(self)
@@ -267,7 +277,61 @@ class ViewingPanel(ctk.CTkFrame):
         self.cube = cube
         self._loaded_path = path
         self._BF = None; self._HA = None
+        self._restore_aspect()
         self._compute_virtual_async()
+
+    # ------------------------------------------------------- pixel aspect
+    def _aspect_file(self, create=False):
+        try:
+            import data as _data
+            return os.path.join(_data.output_dir(self._loaded_path, "viewing",
+                                                 create=create),
+                                "pixel_aspect.json")
+        except Exception:
+            return None
+
+    def _restore_aspect(self):
+        """The pixel aspect saved for this dataset (1 if none)."""
+        a = 1.0
+        f = self._aspect_file()
+        try:
+            if f and os.path.exists(f):
+                import json
+                a = float(json.load(open(f, encoding="utf-8"))
+                          ["pixel_aspect"])
+        except Exception:
+            a = 1.0
+        self.aspect_var.set(f"{a:g}")
+        if self.cube is not None:
+            R, C, H, W = self.cube.shape
+            display_prefs.set_scan_aspect((R, C), a, (H, W))
+
+    def _apply_aspect(self):
+        """Show every map of this scan with pixel aspect y step / x step,
+        and remember it for this dataset."""
+        if self.cube is None:
+            self._set_status("No cube loaded.")
+            return
+        try:
+            a = float(self.aspect_var.get())
+        except ValueError:
+            self._set_status("pixel aspect: enter a number (y step / x step)")
+            return
+        R, C, H, W = self.cube.shape
+        err = display_prefs.set_scan_aspect((R, C), a, (H, W))
+        if err:
+            self._set_status(f"pixel aspect not applied: {err}")
+            return
+        f = self._aspect_file(create=True)
+        try:
+            if f:
+                import json
+                json.dump({"pixel_aspect": a, "scan_shape": [R, C]},
+                          open(f, "w", encoding="utf-8"))
+        except Exception:
+            pass
+        self._set_status(f"maps of this {R}x{C} scan shown with pixel "
+                         f"aspect {a:g} (y step / x step)")
 
     def _compute_virtual_async(self):
         cube = self.cube
