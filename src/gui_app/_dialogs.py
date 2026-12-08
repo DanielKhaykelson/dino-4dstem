@@ -391,7 +391,10 @@ def ask_scan_shape(parent, N: int, H: int, W: int, get_frame=None,
         n = len(cx)
         fi = np.asarray(r["frame_index"])
         kept = np.zeros(n, bool)
-        kept[fi.ravel()[fi.ravel() < n]] = True
+        # every frame of a row counts as scanned (rows of varying length are
+        # resampled, skipping a few frames inside the row - not flyback)
+        for row in fi:
+            kept[int(row.min()):min(n, int(row.max()) + 1)] = True
         first, last = int(fi.min()), int(fi.max())
         t = np.arange(n)
         inside = (t >= first) & (t <= last)
@@ -451,7 +454,9 @@ def ask_scan_shape(parent, N: int, H: int, W: int, get_frame=None,
                     alpha=0.5)
         ax.axvspan(-0.5, r["n_scan"] - 0.5, color="#2ca02c", alpha=0.08)
         ax.axvline(r["n_scan"] - 0.5, color="#d62728", lw=1)
-        ax.set_xlabel("frames from the first kept frame of each row")
+        ax.set_xlabel("scan column (each row resampled to n_scan)"
+                      if lens is not None else
+                      "frames from the first kept frame of each row")
         ax.set_ylabel(ylab)
         ax.set_title("all rows overlaid (green = kept; jumps must fall "
                      "right of the red line)", fontsize=9)

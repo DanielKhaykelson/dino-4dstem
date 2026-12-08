@@ -187,10 +187,11 @@ class _H5Cube4D:
                 ix = self._fi[r, c0:c0 + ncols]
                 if ix.size and np.all(np.diff(ix) == 1):
                     a = np.asarray(self._d[int(ix[0]):int(ix[-1]) + 1])
-                else:                      # h5py wants increasing indices
-                    order = np.argsort(ix)
-                    a = np.asarray(self._d[[int(v) for v in ix[order]]])
-                    a = a[np.argsort(order)]
+                else:
+                    # h5py wants strictly increasing indices: read each
+                    # frame once (a row shorter than n_scan repeats frames)
+                    u, inv = np.unique(ix, return_inverse=True)
+                    a = np.asarray(self._d[[int(v) for v in u]])[inv]
             rows.append(a)
         arr = np.stack(rows, axis=0)
         if self._corr:
