@@ -282,12 +282,91 @@ def row_quality(centre_x, f0: int, period: int, n_scan: int,
 # rows.  It replaces the jump recipe only when that one's period folds
 # clearly worse (1.5x), so data the jump recipe already handles is unchanged.
 
+def _jump_sign(d, jump_px, ramp) -> float:
+    """Ramp direction (+1 / -1).  The flyback jumps go against the ramp, all
+    in one direction (sample excursions jump both ways): on a slow descan
+    (~0.06 px/frame) the median step of a median-filtered series is 0, so
+    the jumps decide when they clearly do; else the median step's sign."""
+    up = int((d > abs(jump_px)).sum()); dn = int((d < -abs(jump_px)).sum())
+    if max(up, dn) >= 4 and max(up, dn) >= 2 * min(up, dn):
+        return -1.0 if up > dn else 1.0
+    return float(np.sign(ramp if ramp else 1.0))
+
+
 def _clean(x) -> np.ndarray:
     x = np.asarray(x, dtype=np.float64)
     ok = np.isfinite(x)
     if ok.sum() < 50:
         raise ValueError("too few usable frame centres to find a raster")
     return np.where(ok, x, np.median(x[ok]))
+
+
+def descan_axis(cx, cy, snap_deg: float = 10.0):
+    """Direction of the flyback on the detector, from the jumps themselves.
+
+    The scan rotation decides where the descan shows: along detector x
+    (every dataset so far), along y, or on a diagonal - and the ramp may go
+    either way.  The flyback is the one large step that repeats every row
+    with the same vector (sample excursions throw the beam-centre fit out
+    and back: varying, both ways), so the most repeated large step vector
+    gives the direction.  Returns ("x" | "y" | "angle", unit vector) or
+    None; within snap_deg of a detector axis that axis is used as it is
+    (the validated recipes run on the raw cx / cy unchanged)."""
+    from scipy.ndimage import median_filter
+    try:
+        x = _clean(cx)
+        y = _clean(cy) if cy is not None else np.zeros_like(x)
+    except ValueError:
+        return None
+    xm = median_filter(x, 5, mode="nearest")
+    ym = median_filter(y, 5, mode="nearest")
+    dx, dy = np.diff(xm), np.diff(ym)
+    mad = lambda v: 1.4826 * float(np.median(np.abs(v - np.median(v))))
+    noise = max(float(np.hypot(mad(dx), mad(dy))), 1e-3)
+    m = np.hypot(dx, dy)
+    J = np.flatnonzero(m > max(8.0 * noise, 1.0))
+    if len(J) < 4:
+        return None
+    grp = np.split(J, np.flatnonzero(np.diff(J) > 3) + 1)
+    V = np.array([(xm[min(len(xm) - 1, g[-1] + 2)] - xm[max(0, g[0] - 1)],
+                   ym[min(len(ym) - 1, g[-1] + 2)] - ym[max(0, g[0] - 1)])
+                  for g in grp])
+    n = np.hypot(V[:, 0], V[:, 1])
+    V, n = V[n > 0], n[n > 0]
+    if len(V) < 4:
+        return None
+    ref = V if len(V) <= 3000 else V[np.linspace(0, len(V) - 1, 3000)
+                                       .astype(int)]
+    cnt = np.array([(np.hypot(*(V - v).T) < 0.35 * np.hypot(*v)).sum()
+                    for v in ref])
+    v0 = ref[int(np.argmax(cnt))]
+    near = np.hypot(*(V - v0).T) < 0.35 * np.hypot(*v0)
+    if near.sum() < 4:
+        return None
+    u = V[near].mean(axis=0)
+    u = u / np.hypot(*u)
+    c = np.cos(np.deg2rad(snap_deg))
+    if abs(u[0]) >= c:
+        return "x", np.array([1.0, 0.0])
+    if abs(u[1]) >= c:
+        return "y", np.array([0.0, 1.0])
+    return "angle", u
+
+
+def descan_signal(sig: dict):
+    """The 1-D descan the raster recipes run on, and a label for it: raw cx
+    (or cy) when the flyback is along a detector axis, else the beam
+    position projected on the flyback direction."""
+    ax = descan_axis(sig["cx"], sig.get("cy"))
+    if ax is None or ax[0] == "x":
+        return np.asarray(sig["cx"]), "x"
+    if ax[0] == "y":
+        return np.asarray(sig["cy"]), "y"
+    u = ax[1]
+    s = (np.asarray(sig["cx"], np.float64) * u[0]
+         + np.asarray(sig["cy"], np.float64) * u[1])
+    ang = float(np.degrees(np.arctan2(u[1], u[0])))
+    return s, f"{ang:.0f} deg from x"
 
 
 def _active(xm: np.ndarray) -> tuple:
@@ -468,6 +547,16 @@ def _raster_from_jumps(x, P: int, jump_px: float, start_rel: int,
 
 
 def detect_raster(sig: dict, n_rows: Optional[int] = None) -> dict:
+    """Raster from the descan along whatever direction the scan puts it
+    (descan_signal: detector x, y or a diagonal; ramp either way); the
+    result's "descan_axis" says which."""
+    s, ax = descan_signal(sig)
+    out = _detect_raster_1d(dict(sig, cx=s), n_rows)
+    out["descan_axis"] = ax
+    return out
+
+
+def _detect_raster_1d(sig: dict, n_rows: Optional[int] = None) -> dict:
     """Full cellulose recipe on the signals from frame_signals.
 
     raster (period / flyback / phase) -> scan start (coherence) -> per-row
@@ -516,18 +605,38 @@ def detect_raster(sig: dict, n_rows: Optional[int] = None) -> dict:
     if not use_robust:
         out = _detect_from(sig, ras, n_rows, jump_px=10.0)
         out["method"] = "jumps"
-        return out
+        return _rows_if_jitter(out, sig, n_rows, 10.0, None)
     pr = raster_from_profile(rp)
     ras = _raster_from_jumps(pr["x"], int(round(pr["P"])), pr["jump_px"],
                              pr["start_rel"], pr["n_flyback"],
                              pr["ramp_sign"])
-    out = _detect_from(dict(sig, cx=pr["x"]), ras, n_rows,
+    out = _detect_from(dict(sig, cx=pr["x"], cx_raw=sig["cx"]), ras, n_rows,
                        jump_px=pr["jump_px"],
                        fly_override=(pr["start_rel"], pr["n_flyback"]),
                        ramp_sign=pr["ramp_sign"], frac_tol=2.0)
     out["method"] = "descan shape"
     out["jump_px"] = pr["jump_px"]
-    return out
+    return _rows_if_jitter(out, sig, n_rows, pr["jump_px"], pr["ramp_sign"])
+
+
+def _rows_if_jitter(out, sig, n_rows, jump_px, ramp_sign):
+    """The period result, or the row-by-row cut when the frames per row
+    jitter by more than 2 frames (detect_raster_rows returns None else)."""
+    try:
+        if not ramp_sign:
+            from scipy.ndimage import median_filter
+            xm = median_filter(_clean(sig["cx"]), 5, mode="nearest")
+            d = np.diff(xm, prepend=xm[0])
+            ramp_sign = _jump_sign(d, jump_px, float(np.median(np.diff(
+                _clean(sig["cx"])))))
+        rr = detect_raster_rows(sig, float(out["period"]), ramp_sign,
+                                jump_px, n_rows)
+    except Exception:
+        rr = None
+    if rr is None:
+        return out
+    rr["jump_px"] = jump_px
+    return rr
 
 
 def _detect_from(sig: dict, ras: dict, n_rows: Optional[int],
@@ -549,8 +658,11 @@ def _detect_from(sig: dict, ras: dict, n_rows: Optional[int],
     # accumulated drift over the scan exceeds a quarter of a row (seen on one dataset:
     # 0.45 x 138 = 62 frames; the cellulose scans, validated with the
     # integer recipe: 0.125 x 50 = 6 frames -> unchanged)
-    # (robust raster: frac_tol frames - its period is already exact)
-    tol = 0.25 * NS if frac_tol is None else frac_tol
+    # (robust raster: frac_tol frames - its period is already exact).
+    # Long rows: a quarter row let ~20 frames of drift through (rows of
+    # 212.6 frames x 34 rows -> jagged edges), so at most 8 frames; the
+    # cellulose scans drift 6 -> unchanged
+    tol = min(0.25 * NS, 8.0) if frac_tol is None else frac_tol
     if (fr is not None and abs(fr["P"] - P) * rows_hint > tol
             and fr["n_on"] >= 0.3 * rows_hint):
         return detect_raster_fractional(sig, ras, fr, n_rows,
@@ -627,7 +739,7 @@ def refine_period(centre_x, P0: int, jump_px: float = 10.0,
     xm = median_filter(x, 5, mode="nearest")
     d = np.diff(xm, prepend=xm[0])
     ramp = float(np.median(d))
-    sgn = ramp_sign if ramp_sign else np.sign(ramp if ramp else 1.0)
+    sgn = ramp_sign if ramp_sign else _jump_sign(d, jump_px, ramp)
     J = np.flatnonzero(d * sgn < -abs(jump_px))
     if len(J) < 4:
         return None
@@ -674,7 +786,7 @@ def detect_raster_fractional(sig: dict, ras: dict, fr: dict,
     Pc = int(np.ceil(Pf))
     d = np.diff(x, prepend=x[0])
     ramp = float(np.median(d))
-    sgn = ramp_sign if ramp_sign else np.sign(ramp if ramp else 1.0)
+    sgn = ramp_sign if ramp_sign else _jump_sign(d, jump_px, ramp)
     jumps = np.flatnonzero(d * sgn < -abs(jump_px))
     ph = np.floor(np.mod(jumps - t0, Pf)).astype(int) % Pc
     cnt = np.bincount(ph, minlength=Pc)
@@ -714,8 +826,19 @@ def detect_raster_fractional(sig: dict, ras: dict, fr: dict,
         # rows actually scanned: one per flyback jump on the fitted lattice,
         # first to last (the parked lead-in / tail have none), as the
         # integer recipe does
-        kk = np.rint((jumps - t0) / Pf)
-        on = np.abs(jumps - t0 - kk * Pf) <= 2
+        # (robust raster: its x is median-filtered over ~P/3 frames, which
+        # erases the last flyback when the beam parks soon after it - count
+        # on the raw series, 5-frame median, instead)
+        jc = jumps
+        if sig.get("cx_raw") is not None:
+            from scipy.ndimage import median_filter
+            xr = np.asarray(sig["cx_raw"], dtype=np.float64)
+            xr = median_filter(np.where(np.isfinite(xr), xr, np.nanmedian(xr)),
+                               5, mode="nearest")
+            dr = np.diff(xr, prepend=xr[0])
+            jc = np.flatnonzero(dr * sgn < -abs(jump_px))
+        kk = np.rint((jc - t0) / Pf)
+        on = np.abs(jc - t0 - kk * Pf) <= 2
         want = (int(kk[on].max() - kk[on].min()) + 1 if on.sum() >= 2
                 else total)
     want = min(want, total)
@@ -750,3 +873,206 @@ def detect_raster_fractional(sig: dict, ras: dict, fr: dict,
                               if sc_ok.size else 0.0),
                 rows_rejected=int(want - okrow[rows].sum()),
                 fractional=True)
+
+
+# ---------------------------------------------------------------------------
+# Rows of varying length (the detector frame count per scan line jitters)
+# ---------------------------------------------------------------------------
+def detect_raster_rows(sig: dict, P0: float, ramp_sign: float,
+                       jump_px: float, n_rows: Optional[int] = None,
+                       min_jitter: float = 2.0) -> Optional[dict]:
+    """Each row cut at its OWN flyback jumps.
+
+    Seen on one dataset: every row covers the same descan
+    but holds 200..224 frames - the frames per scan line jitter, so no single
+    period (integer or fractional) fits and the rows slide by up to ~20
+    frames: jagged edges.  Here each row runs from the end of one flyback to
+    the start of the next, and its L_r frames are resampled to a common
+    n_scan columns by time within the row (the descan is linear within a
+    row): column c = frame start_r + floor((c + 0.5) L_r / n_scan).
+
+    Returns None when the rows are regular (jump-to-jump spread below
+    min_jitter frames): the period recipes are exact there."""
+    from scipy.ndimage import median_filter
+    x = _clean(sig["cx"])
+    N = len(x)
+    sgn = float(ramp_sign) if ramp_sign else -1.0
+    xm = median_filter(x, 5, mode="nearest")
+    d = np.diff(xm, prepend=xm[0])
+    thr = 0.5 * abs(jump_px)
+    J = np.flatnonzero(d * sgn < -thr)
+    if len(J) < 6:
+        return None
+    # one event per flyback (a jump may take two frames)
+    grp = np.split(J, np.flatnonzero(np.diff(J) > 3) + 1)
+    ev = np.array([g[0] for g in grp])
+    pre = np.array([np.median(xm[max(0, e - 8):max(1, e - 2)]) for e in ev])
+    post = np.array([np.median(xm[min(N - 1, e + 3):min(N, e + 9)])
+                     for e in ev])
+    size = (post - pre) * (-sgn)
+    A = float(np.median(size[(size > abs(jump_px)) & (size < 4 * abs(jump_px))])
+              if ((size > abs(jump_px)) & (size < 4 * abs(jump_px))).sum() >= 4
+              else np.median(size))
+    if not np.isfinite(A) or A <= 0:
+        return None
+    good = (size > 0.6 * A) & (size < 2.0 * A)
+    if good.sum() < 4:
+        return None
+    E = float(np.median(pre[good]))            # ramp end level
+    S = float(np.median(post[good]))           # ramp start level
+    tl = max(0.25 * A, 1.0)
+    # closes the row before it: from the end level, a jump of about one
+    # descan (the beam may park right after the last row: peak, not plateau)
+    peak = np.array([np.max((xm[e:e + 3] - p) * (-sgn)) for e, p in zip(ev, pre)])
+    is_end = (np.abs(pre - E) < tl) & (peak > 0.6 * A) & (peak < 3.0 * A)
+    is_start = (size > 0.6 * A) & (np.abs(post - S) < tl)  # opens the next
+    # flyback frames around a jump, from the jump-aligned profile
+    st_ev = ev[is_start & is_end]
+    if len(st_ev) < 4:
+        return None
+    K = 12
+    W = np.stack([x[e - 3 * K:e + 3 * K] for e in st_ev
+                  if e - 3 * K >= 0 and e + 3 * K <= N])
+    prof = np.median(W, axis=0)
+    k = np.arange(-3 * K, 3 * K)
+    noise = 1.4826 * float(np.median(np.abs(np.diff(x) -
+                                            np.median(np.diff(x))))) / np.sqrt(2)
+    tol = max(4 * noise, 0.08 * A, 0.15)
+    lb = (k >= -3 * K) & (k < -K)
+    la = (k >= K) & (k < 3 * K)
+    cb = np.polyfit(k[lb], prof[lb], 1); ca = np.polyfit(k[la], prof[la], 1)
+    n_pre = 0
+    while n_pre < K and abs(prof[3 * K - 1 - n_pre] -
+                            np.polyval(cb, -1 - n_pre)) > tol:
+        n_pre += 1
+    n_post = 0
+    while n_post < K and abs(prof[3 * K + n_post] -
+                             np.polyval(ca, n_post)) > tol:
+        n_post += 1
+    # the ramp lines at the jump frame: where a row ends / the next starts
+    E0, S0 = float(np.polyval(cb, 0)), float(np.polyval(ca, 0))
+    n_pre += 1; n_post += 1                    # a settle frame either side
+    # rows between consecutive (start, end) events
+    rows = []                                   # (first frame, n frames)
+    idx = np.flatnonzero(is_start | is_end)
+    for i0, i1 in zip(idx[:-1], idx[1:]):
+        if not (is_start[i0] and is_end[i1]):
+            continue
+        g = ev[i1] - ev[i0]
+        m = int(round(g / P0))
+        if m < 1 or abs(g - m * P0) > 0.3 * P0 or m > 3:
+            continue
+        for j in range(m):                      # a missed jump: split evenly
+            a = int(round(ev[i0] + j * g / m)) + (n_post if j == 0 else 0)
+            b = int(round(ev[i0] + (j + 1) * g / m)) - (n_pre if j == m - 1
+                                                        else 0)
+            rows.append((a, b - a))
+    if len(rows) < 4:
+        return None
+    gaps = np.diff([r[0] for r in rows]).astype(float)
+    gaps = gaps[np.abs(gaps - P0) < 0.3 * P0]
+    jit = 1.4826 * float(np.median(np.abs(gaps - np.median(gaps))))
+    if jit < min_jitter:
+        return None
+    Lmed = float(np.median([r[1] for r in rows]))
+    Pm = Lmed + n_pre + n_post
+
+    def _ramp_ok(a, L):
+        # a straight ramp of the right direction and descan per frame
+        if a < 0 or a + L > N or L < 0.7 * Lmed:
+            return False
+        seg = xm[a:a + L]; t = np.arange(L)
+        # sample excursions (beam fit thrown off the disc) are not descan
+        on = (seg > min(S, E) - tl) & (seg < max(S, E) + tl)
+        if on.sum() < 0.6 * L:
+            return False
+        c = np.polyfit(t[on], seg[on], 1)
+        seg, t = seg[on], t[on]
+        amp = abs(c[0]) * L
+        return (np.sign(c[0]) == sgn and 0.75 * A * L / Pm < amp
+                < 1.3 * A * L / Pm
+                and float(np.median(np.abs(seg - np.polyval(c, t)))) < tl)
+
+    # the row before the first jump has no flyback to start from: it starts
+    # where its ramp, extrapolated back, reaches the start level
+    i_first = [i for i in np.flatnonzero(is_end) if ev[i] - n_pre <= rows[0][0]]
+    e0 = ev[i_first[0]] if i_first else None
+    if e0 is not None and not any(abs(r[0] + r[1] + n_pre - e0) <= 2
+                                  for r in rows):
+        b = e0 - n_pre
+        seg_t = np.arange(b - int(0.6 * Lmed), b)
+        if seg_t[0] >= 0:
+            c = np.polyfit(seg_t, xm[seg_t], 1)
+            if np.sign(c[0]) == sgn and c[0] != 0:
+                t_s = int(np.ceil((S0 - c[1]) / c[0])) + n_post
+                if _ramp_ok(t_s, b - t_s):
+                    rows.insert(0, (t_s, b - t_s))
+    # the row after the last jump: ends where its ramp reaches the end level
+    i_last = [i for i in np.flatnonzero(is_start)
+              if ev[i] + n_post >= rows[-1][0] + rows[-1][1]]
+    if i_last:
+        e1 = ev[i_last[-1]]
+        a = e1 + n_post
+        seg_t = np.arange(a, min(N, a + int(0.6 * Lmed)))
+        if len(seg_t) > 10:
+            c = np.polyfit(seg_t, xm[seg_t], 1)
+            if np.sign(c[0]) == sgn and c[0] != 0:
+                t_e = int(np.floor((E0 - c[1]) / c[0])) - n_pre
+                if t_e <= N and _ramp_ok(a, t_e - a):
+                    rows.append((a, t_e - a))
+    # a row's first / last few frames off the descan band (the beam parked
+    # or glitched next to a jump) are not scan pixels
+    lo_b, hi_b = min(S0, E0) - tl, max(S0, E0) + tl
+    off = lambda i: not (lo_b < x[i] < hi_b)
+    trimmed = []
+    for a, L in rows:
+        for _ in range(5):
+            if L > 1 and off(a):
+                a += 1; L -= 1
+            if L > 1 and off(a + L - 1):
+                L -= 1
+        trimmed.append((a, L))
+    rows = trimmed
+    starts = np.array([r[0] for r in rows], dtype=np.int64)
+    lens = np.array([r[1] for r in rows], dtype=np.int64)
+    # columns: (nearly) the shortest row, so a column is never a repeated
+    # frame; longer rows skip a few (the extrapolated end rows not counted)
+    ns = int(np.floor(np.percentile(lens[1:-1] if len(lens) > 4 else lens,
+                                    5)))
+    okrow = np.array([_ramp_ok(a, L) for a, L in rows])
+    R = len(rows)
+    frac = np.asarray(sig["bf"], float) / np.maximum(np.asarray(sig["tot"],
+                                                                 float), 1)
+    cols = (np.arange(ns) + 0.5) / ns
+    fi_all = np.minimum(starts[:, None] + np.floor(cols[None, :] *
+                                                   lens[:, None]),
+                        N - 1).astype(np.int64)
+    G = frac[fi_all]
+    cc = np.array([np.corrcoef(G[i], G[i + 1])[0, 1] for i in range(R - 1)])
+    cc = np.where(np.isfinite(cc), cc, np.nan)
+    ny_note = ""
+    want = R
+    if n_rows:
+        if int(n_rows) <= R:
+            want = int(n_rows)
+        else:
+            ny_note = (f"Ny = {int(n_rows)} but the descan shows {R} "
+                       f"scanned rows - {R} used.")
+    best_k, best_sc = 0, -np.inf
+    for k0 in range(0, R - want + 1):
+        seg = cc[k0:k0 + want - 1]
+        sc = float(np.nanmean(seg)) if np.isfinite(seg).any() else -np.inf
+        if sc > best_sc:
+            best_sc, best_k = sc, k0
+    sel = slice(best_k, best_k + want)
+    starts, lens, fi = starts[sel], lens[sel], fi_all[sel]
+    return dict(period=float(np.mean(lens) + n_pre + n_post),
+                n_scan=ns, n_flyback=int(n_pre + n_post), fly_phase=0,
+                f0=int(starts[0]), n_rows=int(want), frame_index=fi,
+                starts=[int(v) for v in starts], lengths=[int(v) for v in lens],
+                row_len=(int(lens.min()), int(lens.max())), jitter=jit,
+                raster_conf=float(okrow[sel].mean()), n_jumps=int(len(ev)),
+                row_corr=best_sc if np.isfinite(best_sc) else 0.0,
+                start_margin=1.0,
+                rows_rejected=int(want - okrow[sel].sum()),
+                ny_note=ny_note, method="row by row")

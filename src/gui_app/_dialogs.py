@@ -382,7 +382,12 @@ def ask_scan_shape(parent, N: int, H: int, W: int, get_frame=None,
         from matplotlib.figure import Figure
         from matplotlib.backends.backend_tkagg import (
             FigureCanvasTkAgg, NavigationToolbar2Tk)
-        cx = np.asarray(sg["cx"], float)
+        # the descan the raster was found on (detector x, y or diagonal)
+        from flyback import descan_signal
+        cx, ax_lab = descan_signal(sg)
+        cx = np.asarray(cx, float)
+        ylab = (f"beam {ax_lab} (px)" if ax_lab in ("x", "y")
+                else f"beam along descan, {ax_lab} (px)")
         n = len(cx)
         fi = np.asarray(r["frame_index"])
         kept = np.zeros(n, bool)
@@ -410,7 +415,7 @@ def ask_scan_shape(parent, N: int, H: int, W: int, get_frame=None,
             if m.any():
                 ax.plot(t[m], cx[m], ".", ms=1.5, color=col, label=lab,
                         zorder=2)
-        ax.set_xlabel("frame"); ax.set_ylabel("beam x (px)")
+        ax.set_xlabel("frame"); ax.set_ylabel(ylab)
         ax.set_title(f"descan: {r['n_rows']} rows x {r['n_scan']} scan "
                      f"frames, period {r['period']:.2f} ({r['n_flyback']} "
                      f"flyback), first scan frame {int(round(r['f0']))}",
@@ -429,22 +434,25 @@ def ask_scan_shape(parent, N: int, H: int, W: int, get_frame=None,
         for row in fi[:4]:
             ax.axvline(row[0], color="#2ca02c", lw=0.8, ls="--")
             ax.axvline(row[-1], color="#2ca02c", lw=0.8, ls=":")
-        ax.set_xlabel("frame"); ax.set_ylabel("beam x (px)")
+        ax.set_xlabel("frame"); ax.set_ylabel(ylab)
         ax.set_title("first rows (dashed = first, dotted = last kept "
                      "frame)", fontsize=9)
         # every row overlaid from its first kept frame
         ax = fig.add_subplot(gs[1, 1])
         P = int(np.ceil(r["period"]))
+        lens = r.get("lengths")
         for k, row in enumerate(fi):
             s0 = int(row[0])
-            seg = cx[s0:min(n, s0 + P + 3)]
-            ax.plot(np.arange(len(seg)), seg, lw=0.5,
+            # rows of varying length: plot in columns (frames x n_scan / L)
+            sc = (r["n_scan"] / lens[k]) if lens is not None else 1.0
+            seg = cx[s0:min(n, s0 + int(P / sc) + 3)]
+            ax.plot(np.arange(len(seg)) * sc, seg, lw=0.5,
                     color=(0.2, 0.5 + 0.4 * k / max(len(fi), 1), 0.2),
                     alpha=0.5)
         ax.axvspan(-0.5, r["n_scan"] - 0.5, color="#2ca02c", alpha=0.08)
         ax.axvline(r["n_scan"] - 0.5, color="#d62728", lw=1)
         ax.set_xlabel("frames from the first kept frame of each row")
-        ax.set_ylabel("beam x (px)")
+        ax.set_ylabel(ylab)
         ax.set_title("all rows overlaid (green = kept; jumps must fall "
                      "right of the red line)", fontsize=9)
         cv.draw_idle()
@@ -488,6 +496,9 @@ def ask_scan_shape(parent, N: int, H: int, W: int, get_frame=None,
             ny, nx = r["n_rows"], r["n_scan"]
             detected["raster"] = dict(f0=r["f0"], period=r["period"],
                                       n_scan=nx, n_rows=ny)
+            if r.get("starts") is not None:      # rows of varying length
+                detected["raster"].update(starts=list(r["starts"]),
+                                          lengths=list(r["lengths"]))
             detected["grid"] = (ny, nx)
             ny_var.set(ny); nx_var.set(nx)
             notes = [r["ny_note"]] if r.get("ny_note") else []
@@ -509,6 +520,12 @@ def ask_scan_shape(parent, N: int, H: int, W: int, get_frame=None,
                 + ("  Rows found from the descan shape (long rows / small "
                    f"descan; jump threshold {r.get('jump_px', 0):.1f} px)."
                    if r.get("method") == "descan shape" else "")
+                + (f"  Rows vary from {r['row_len'][0]} to {r['row_len'][1]} "
+                   f"frames, so each row is cut at its own flyback and "
+                   f"resampled to {nx} columns."
+                   if r.get("method") == "row by row" else "")
+                + (f"  Descan along detector {r['descan_axis']}."
+                   if r.get("descan_axis", "x") != "x" else "")
                 + ("  " + "  ".join(notes) if notes else "")))
         except Exception as e:
             import traceback

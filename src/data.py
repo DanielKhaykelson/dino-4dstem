@@ -71,10 +71,24 @@ def raster_frame_index(raster, n_frames, dataset=None):
           f0 = 0 when the user enters the grid by hand.
       {"map": "<dataset path>"}             -- the file's own (Ny, Nx) index
           map (e.g. "scan indices"), which is exact and needs no detection.
+      {"starts", "lengths", "n_scan", "n_rows", ...}  -- rows of varying
+          length (the frames per scan line jitter): row r holds lengths[r]
+          frames from starts[r], resampled to n_scan columns by time,
+          column c = starts[r] + floor((c + 0.5) * lengths[r] / n_scan).
     """
     if not raster:
         return None
-    if "map" in raster:
+    if raster.get("starts") is not None:
+        st = np.asarray(raster["starts"], dtype=np.int64)
+        ln = np.asarray(raster["lengths"], dtype=np.int64)
+        ns = int(raster["n_scan"])
+        if len(st) != len(ln) or len(st) != int(raster["n_rows"]):
+            raise ValueError("per-row raster: starts / lengths / n_rows "
+                             "disagree")
+        cols = (np.arange(ns) + 0.5) / ns
+        fi = (st[:, None] + np.floor(cols[None, :] * ln[:, None])
+              ).astype(np.int64)
+    elif "map" in raster:
         if dataset is None:
             raise ValueError("a file-provided scan map needs the HDF5 file")
         fi = np.asarray(dataset.file[raster["map"]], dtype=np.int64)
@@ -1064,6 +1078,9 @@ def _open_mib(path, scan_shape=None, raster=None):
         # rows of `period` frames, keep the first n_scan of each.
         if "map" in raster:
             raise ValueError("a .mib carries no scan map; use a raster")
+        if raster.get("starts") is not None:
+            raise ValueError("rows of varying length are not supported for "
+                             ".mib files yet")
         if (float(raster["period"]) != int(float(raster["period"])) or
                 float(raster.get("f0", 0)) != int(float(raster.get("f0", 0)))):
             raise ValueError("a fractional row period is not supported for "
