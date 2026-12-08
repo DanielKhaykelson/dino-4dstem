@@ -551,7 +551,9 @@ def detect_raster(sig: dict, n_rows: Optional[int] = None) -> dict:
     (descan_signal: detector x, y or a diagonal; ramp either way); the
     result's "descan_axis" says which."""
     s, ax = descan_signal(sig)
-    out = _detect_raster_1d(dict(sig, cx=s), n_rows)
+    # (the 2-D beam position travels along for the row-by-row placement)
+    out = _detect_raster_1d(dict(sig, cx=s, cx2=sig["cx"],
+                                 cy2=sig.get("cy")), n_rows)
     out["descan_axis"] = ax
     return out
 
@@ -1047,6 +1049,78 @@ def detect_raster_rows(sig: dict, P0: float, ramp_sign: float,
     fi_all = np.minimum(starts[:, None] + np.floor(cols[None, :] *
                                                    lens[:, None]),
                         N - 1).astype(np.int64)
+    # Columns by the beam's own descan position, not by time: frames are
+    # not evenly spaced in time within a row (seen on one dataset: bursts
+    # of ~6 frames lost every ~30 frames, so time placement shifts every
+    # column after a burst).  The beam moves along the fast-scan descan u
+    # within a row and drifts along the slow-scan w from row to row; the
+    # fast-scan position is the u component in the (u, w) basis, so the
+    # slow drift (~0.6 px over that scan = 9 columns of shear if ignored)
+    # cannot shear the map and the result does not depend on the scan
+    # angle.  One start / end level for all rows keeps the real row-to-row
+    # offsets (adjacent-row match 0.53, vs 0.26 by time).  Sample
+    # excursions are replaced by the row's robust line; a row whose
+    # mapping is implausible keeps the time placement.
+    by_pos = np.zeros(len(starts), bool)
+    X2 = sig.get("cx2", sig["cx"]); Y2 = sig.get("cy2", None)
+    try:
+        X2 = _clean(X2)
+        Y2 = _clean(Y2) if Y2 is not None else np.zeros(N)
+        fits = []
+        for a, L in zip(starts, lens):
+            t = np.arange(L); Pp = np.c_[X2[a:a + L], Y2[a:a + L]]
+            bad = np.linalg.norm(Pp - np.median(Pp, 0), axis=1) > 0.6 * A
+            ok_fit = True
+            for _ in range(3):
+                if (~bad).sum() < 0.5 * L:
+                    ok_fit = False
+                    break
+                c0 = np.polyfit(t[~bad], Pp[~bad, 0], 1)
+                c1 = np.polyfit(t[~bad], Pp[~bad, 1], 1)
+                fit = np.c_[np.polyval(c0, t), np.polyval(c1, t)]
+                bad = (np.linalg.norm(Pp - fit, axis=1)
+                       > max(1.0, 0.08 * A))
+            if not ok_fit or (~bad).sum() < 0.5 * L:
+                fits.append(None)
+                continue
+            Pp[bad] = fit[bad]
+            fits.append((Pp, np.array([c0[0], c1[0]]) * L, fit.mean(0)))
+        good = [f for f in fits if f is not None]
+        if len(good) >= 4:
+            u = np.median([f[1] for f in good], axis=0)
+            u = u / np.linalg.norm(u)
+            ri = np.array([i for i, f in enumerate(fits) if f is not None])
+            w = np.polyfit(ri, np.array([f[2] for f in good]), 1)[0]
+            wn = float(np.linalg.norm(w))
+            B = None
+            if wn > 1e-9 and abs(np.dot(u, w / wn)) < 0.9:
+                B = np.linalg.inv(np.c_[u, w / wn])
+            coords = {}
+            for i, f in enumerate(fits):
+                if f is None:
+                    continue
+                q = (B @ f[0].T)[0] if B is not None else f[0] @ u
+                coords[i] = median_filter(q, 3, mode="nearest")
+            S_all = float(np.median([np.median(c[:4])
+                                     for c in coords.values()]))
+            E_all = float(np.median([np.median(c[-4:])
+                                     for c in coords.values()]))
+            if abs(S_all - E_all) > 0.5 * A:
+                cc_ = np.arange(ns) + 0.5
+                for i, q in coords.items():
+                    L = int(lens[i]); t = np.arange(L)
+                    col = np.maximum.accumulate((S_all - q) / (S_all - E_all)
+                                                * ns)
+                    if (np.abs(col - (t + 0.5) * ns / L).max() > 0.25 * ns
+                            or col[-1] - col[0] < 0.7 * ns):
+                        continue
+                    j = np.clip(np.searchsorted(col, cc_), 1, L - 1)
+                    j = np.where(np.abs(col[j - 1] - cc_)
+                                 <= np.abs(col[j] - cc_), j - 1, j)
+                    fi_all[i] = starts[i] + j
+                    by_pos[i] = True
+    except Exception:
+        by_pos[:] = False
     G = frac[fi_all]
     cc = np.array([np.corrcoef(G[i], G[i + 1])[0, 1] for i in range(R - 1)])
     cc = np.where(np.isfinite(cc), cc, np.nan)
@@ -1075,4 +1149,5 @@ def detect_raster_rows(sig: dict, P0: float, ramp_sign: float,
                 row_corr=best_sc if np.isfinite(best_sc) else 0.0,
                 start_margin=1.0,
                 rows_rejected=int(want - okrow[sel].sum()),
+                rows_by_position=int(by_pos[sel].sum()),
                 ny_note=ny_note, method="row by row")

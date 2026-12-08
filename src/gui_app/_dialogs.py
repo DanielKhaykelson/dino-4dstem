@@ -502,8 +502,9 @@ def ask_scan_shape(parent, N: int, H: int, W: int, get_frame=None,
             detected["raster"] = dict(f0=r["f0"], period=r["period"],
                                       n_scan=nx, n_rows=ny)
             if r.get("starts") is not None:      # rows of varying length
-                detected["raster"].update(starts=list(r["starts"]),
-                                          lengths=list(r["lengths"]))
+                detected["raster"].update(
+                    starts=list(r["starts"]), lengths=list(r["lengths"]),
+                    frames=np.asarray(r["frame_index"]).tolist())
             detected["grid"] = (ny, nx)
             ny_var.set(ny); nx_var.set(nx)
             notes = [r["ny_note"]] if r.get("ny_note") else []
@@ -527,7 +528,10 @@ def ask_scan_shape(parent, N: int, H: int, W: int, get_frame=None,
                    if r.get("method") == "descan shape" else "")
                 + (f"  Rows vary from {r['row_len'][0]} to {r['row_len'][1]} "
                    f"frames, so each row is cut at its own flyback and "
-                   f"resampled to {nx} columns."
+                   f"resampled to {nx} columns"
+                   + (f" by the beam's descan position "
+                      f"({r.get('rows_by_position', 0)}/{ny} rows)."
+                      if r.get("rows_by_position") else ".")
                    if r.get("method") == "row by row" else "")
                 + (f"  Descan along detector {r['descan_axis']}."
                    if r.get("descan_axis", "x") != "x" else "")

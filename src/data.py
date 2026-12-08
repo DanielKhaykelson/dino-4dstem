@@ -71,6 +71,8 @@ def raster_frame_index(raster, n_frames, dataset=None):
           f0 = 0 when the user enters the grid by hand.
       {"map": "<dataset path>"}             -- the file's own (Ny, Nx) index
           map (e.g. "scan indices"), which is exact and needs no detection.
+      {"frames": [[...], ...], ...}         -- explicit (Ny, Nx) source frames
+          (rows of varying length placed by the beam's descan position).
       {"starts", "lengths", "n_scan", "n_rows", ...}  -- rows of varying
           length (the frames per scan line jitter): row r holds lengths[r]
           frames from starts[r], resampled to n_scan columns by time,
@@ -78,7 +80,10 @@ def raster_frame_index(raster, n_frames, dataset=None):
     """
     if not raster:
         return None
-    if raster.get("starts") is not None:
+    if raster.get("frames") is not None:
+        # explicit (Ny, Nx) source frames (rows placed by the descan)
+        fi = np.asarray(raster["frames"], dtype=np.int64)
+    elif raster.get("starts") is not None:
         st = np.asarray(raster["starts"], dtype=np.int64)
         ln = np.asarray(raster["lengths"], dtype=np.int64)
         ns = int(raster["n_scan"])
@@ -1079,7 +1084,7 @@ def _open_mib(path, scan_shape=None, raster=None):
         # rows of `period` frames, keep the first n_scan of each.
         if "map" in raster:
             raise ValueError("a .mib carries no scan map; use a raster")
-        if raster.get("starts") is not None:
+        if raster.get("starts") is not None or raster.get("frames") is not None:
             raise ValueError("rows of varying length are not supported for "
                              ".mib files yet")
         if (float(raster["period"]) != int(float(raster["period"])) or
